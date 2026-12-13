@@ -4,13 +4,16 @@ Torrents and magnet links go through libtorrent; http/https/ftp links go through
 with many connections per file.  One list shows both.
 """
 
+import colorsys
 import json
+import math
 import os
 import subprocess
 import shutil
 import sys
 import threading
 import time
+from collections import deque
 
 import gi
 
@@ -45,20 +48,81 @@ DEFAULTS = {
     "engines": {},         # search engine id -> on/off; missing = engine's default
 }
 
+NARROW = "max-width: 860sp"   # under this the column on the right gives the window to the list
+COLUMN = 380                  # px: the column on the right
+HISTORY = 60                  # seconds of speed the graphs show
+VIEWS = (("all", "All"), ("active", "Downloading"), ("done", "Finished"), ("search", "Search"))
+# Hues the window wears: its own blue, a direct link's purple, green when done, amber on hold, red for a failure.
+HOUSE, LINK, FINE, HELD, BAD = 0.59, 0.76, 0.40, 0.10, 0.0
+
 CSS = """
-.dl-name { font-weight: 600; }
-.dl-status { font-size: 0.9em; font-feature-settings: "tnum"; }
-.dl-icon { border-radius: 10px; min-width: 40px; min-height: 40px; background: alpha(var(--accent-bg-color), 0.15); color: var(--accent-color); }
-.dl-icon.link { background: alpha(var(--purple-3, #9141ac), 0.15); color: var(--purple-3, #9141ac); }
-.dl-icon.finished { background: alpha(var(--success-color), 0.15); color: var(--success-color); }
-.dl-icon.failed { background: alpha(var(--error-color), 0.15); color: var(--error-color); }
-progressbar.dl > trough { min-height: 6px; border-radius: 99px; }
-progressbar.dl > trough > progress { min-height: 6px; border-radius: 99px; }
-progressbar.dl.finished > trough > progress { background-color: var(--success-color); }
+/* the window also fades between two shades of the colour of what is picked (see _apply_palette) */
+window.dl { background-color: color-mix(in srgb, var(--window-bg-color), var(--dl-tint) 11%);
+  transition: background-color 600ms ease; }
+.dl-display { font-weight: 800; letter-spacing: -0.02em; }
+.dl-dim { opacity: 0.56; }
+.dl-wordmark { font-size: 1.3em; font-weight: 900; letter-spacing: -0.04em; color: var(--accent-color); }
+
+/* the names of the views are the navigation: the one on show in full ink */
+button.dl-tab { font-size: 1.7em; padding: 0 12px 0 0; min-height: 0; background: none; box-shadow: none;
+  opacity: 0.32; transition: opacity 160ms ease; }
+button.dl-tab:hover { opacity: 0.6; }
+button.dl-tab.on { opacity: 1; }
+.narrow button.dl-tab { font-size: 1.2em; padding-right: 8px; }
+button.dl-sort { font-weight: 400; opacity: 0.75; }
+.dl-head-title { font-size: 1.25em; }
+
+list.dl-rows { background: none; }
+list.dl-rows > row { padding: 0 22px; border-radius: 8px; }
+list.dl-rows > row:selected { background-color: alpha(var(--accent-bg-color), 0.16); }
+.dl-row { min-height: 40px; padding: 9px 0; border-bottom: 1px solid alpha(currentColor, 0.07); }
+.dl-row-text { font-size: 1.03em; }
+.dl-row-sub { font-size: 0.88em; opacity: 0.56; font-feature-settings: "tnum"; }
+.dl-row-end { font-size: 0.9em; opacity: 0.5; font-feature-settings: "tnum"; }
+.dl-row button.flat { opacity: 0.6; }
+.dl-row button.flat:hover, .dl-row button.flat:checked { opacity: 1; }
+.dl-tile { border-radius: 10px; min-width: 38px; min-height: 38px;
+  background-color: alpha(var(--blue-3, #3584e4), 0.15);
+  color: color-mix(in srgb, var(--blue-3, #3584e4) 78%, var(--window-fg-color)); }
+.dl-tile.link { background-color: alpha(var(--purple-3, #9141ac), 0.15);
+  color: color-mix(in srgb, var(--purple-3, #9141ac) 78%, var(--window-fg-color)); }
+.dl-tile.finished { background-color: alpha(var(--success-color), 0.15); color: var(--success-color); }
+.dl-tile.failed { background-color: alpha(var(--error-color), 0.15); color: var(--error-color); }
+progressbar.dl > trough { min-height: 4px; border-radius: 99px; }
+progressbar.dl > trough > progress { min-height: 4px; border-radius: 99px; }
 progressbar.dl.paused > trough > progress { background-color: alpha(var(--window-fg-color), 0.35); }
 progressbar.dl.failed > trough > progress { background-color: var(--error-color); }
-.status-bar { padding: 4px 12px; font-size: 0.9em; font-feature-settings: "tnum"; }
-.drop-highlight { background: alpha(var(--accent-bg-color), 0.08); }
+
+.dl-welcome-title { font-size: 2em; }
+.dl-mini { padding: 7px 22px; border-top: 1px solid alpha(currentColor, 0.1); font-size: 0.9em;
+  font-feature-settings: "tnum"; }
+.drop-highlight { background-color: alpha(var(--accent-bg-color), 0.08); }
+
+/* the column on the right: the download that is picked, or all of them, in its colour */
+.dl-stage { color: white;
+  background-image: linear-gradient(to bottom, var(--dl-a), var(--dl-m) 46%, var(--dl-b)); }
+.dl-stage button, .dl-stage windowcontrols button { color: white; box-shadow: none; }
+.dl-stage button.flat:hover { background-color: alpha(white, 0.12); }
+.dl-stage .dl-graph { color: var(--dl-ink); }
+.dl-section { font-size: 0.8em; font-weight: 700; opacity: 0.62; }
+.dl-stage-big { font-size: 2.6em; font-weight: 800; letter-spacing: -0.03em; font-feature-settings: "tnum"; }
+.dl-stage-sub { font-size: 1.02em; font-weight: 600; color: var(--dl-ink); }
+.dl-stage-title { font-size: 1.3em; line-height: 1.15; }
+.dl-time { font-size: 0.82em; opacity: 0.62; font-feature-settings: "tnum"; }
+.dl-key { opacity: 0.62; }
+.dl-stat { font-weight: 700; font-feature-settings: "tnum"; }
+.dl-detail { border-bottom: 1px solid alpha(white, 0.1); padding: 7px 0; }
+.dl-note { opacity: 0.8; }
+.dl-stage progressbar > trough { min-height: 4px; border-radius: 99px; background-color: alpha(white, 0.18); }
+.dl-stage progressbar > trough > progress { min-height: 4px; border-radius: 99px; background-color: var(--dl-ink); }
+.dl-stage button.dl-main { min-height: 40px; border-radius: 999px; font-weight: 700; padding: 0 22px;
+  background-color: var(--dl-ink); color: #111114; }
+.dl-stage button.dl-main:hover { filter: brightness(1.1); }
+.dl-stage button.dl-second { min-height: 40px; border-radius: 999px; font-weight: 700; padding: 0 18px;
+  background-color: alpha(white, 0.14); }
+.dl-stage button.dl-second:hover { background-color: alpha(white, 0.22); }
+.dl-stage button.dl-round { min-width: 40px; min-height: 40px; padding: 0; border-radius: 999px; }
+.dl-stage button.dl-round.danger:hover { background-color: alpha(#ff6b6b, 0.34); }
 """
 
 
@@ -141,12 +205,129 @@ def describe(it):
     elif it.state == DONE:
         parts.append(f"{fmt_size(it.total)} · Done" if it.total else "Done")
     elif it.state == ERROR:
-        msg = it.error or "Failed"
-        if msg.startswith("CUID#"):
-            msg = msg.split(" - ", 1)[-1]
-        msg = msg.replace("failed:", "failed: ")
-        parts.append(msg)
+        parts.append(error_text(it))
     return " · ".join(parts)
+
+
+def error_text(it):
+    msg = it.error or "Failed"
+    if msg.startswith("CUID#"):
+        msg = msg.split(" - ", 1)[-1]
+    return msg.replace("failed:", "failed: ")
+
+
+def figure(it):
+    """The big figure in the column: how far a download is."""
+    if it.state in FINISHED_STATES:
+        return "Done"
+    if it.state == ERROR:
+        return "Failed"
+    if it.state in (METADATA, CONNECTING):
+        return "Starting"
+    return f"{int(it.progress * 100)}%"
+
+
+def headline(it):
+    """What a download is doing, in a few words: the line under the big figure."""
+    if it.state == METADATA:
+        return "Getting torrent info"
+    if it.state == CHECKING:
+        return "Checking files"
+    if it.state == CONNECTING:
+        return "Connecting…"
+    if it.state == QUEUED:
+        return "Waiting"
+    if it.state == PAUSED:
+        return "Paused"
+    if it.state == DOWNLOADING:
+        return fmt_eta(it.eta) if it.eta is not None else "Downloading"
+    if it.state == SEEDING:
+        return "Sharing"
+    if it.state == ERROR:
+        return "Couldn't finish"
+    return fmt_size(it.total) if it.total else "Finished"
+
+
+def main_action(it):
+    """The one thing to do with a download right now, as a button's words."""
+    if it.state == SEEDING:
+        return "Stop Sharing"
+    if it.state == ERROR:
+        return "Retry"
+    if it.state == PAUSED:
+        return "Resume"
+    if it.state == DONE:
+        return "Open"
+    return "Pause"
+
+
+def hue_of(it):
+    """The colour the window wears for a download."""
+    if it.state == ERROR:
+        return BAD
+    if it.state in FINISHED_STATES:
+        return FINE
+    if it.state in (PAUSED, QUEUED):
+        return HELD
+    return LINK if it.kind == "link" else HOUSE
+
+
+def _hex(rgb):
+    return "#%02x%02x%02x" % tuple(round(min(1, max(0, c)) * 255) for c in rgb)
+
+
+def icon_button(icon, tip, *classes, **kwargs):
+    button = Gtk.Button(icon_name=icon, tooltip_text=tip, **kwargs)
+    for c in classes:
+        button.add_css_class(c)
+    return button
+
+
+class Graph(Gtk.DrawingArea):
+    """The last minute of a speed as a line over a soft fill, in the widget's CSS colour."""
+
+    def __init__(self, height=76, **kwargs):
+        super().__init__(content_height=height, hexpand=True, **kwargs)
+        self.add_css_class("dl-graph")
+        self.points = ()
+        self.set_draw_func(self._draw)
+
+    def plot(self, points):
+        self.points = tuple(points)
+        self.queue_draw()
+
+    def _draw(self, _area, cr, w, h):
+        c = self.get_color()
+        r = min(12, h / 4)
+        cr.new_sub_path()
+        cr.arc(w - r, r, r, -math.pi / 2, 0)
+        cr.arc(w - r, h - r, r, 0, math.pi / 2)
+        cr.arc(r, h - r, r, math.pi / 2, math.pi)
+        cr.arc(r, r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+        cr.set_source_rgba(c.red, c.green, c.blue, 0.08)
+        cr.fill_preserve()
+        cr.clip()
+        pts = self.points
+        if len(pts) < 2:
+            return
+        top = max(max(pts), 64 * 1024) * 1.15   # a trickle stays a low line instead of filling the box
+        step = w / (HISTORY - 1)
+        x0 = w - (len(pts) - 1) * step
+        cr.move_to(x0, h - 2 - (h - 6) * pts[0] / top)
+        for i, p in enumerate(pts[1:], 1):
+            cr.line_to(x0 + i * step, h - 2 - (h - 6) * p / top)
+        line = cr.copy_path()
+        cr.line_to(w, h)
+        cr.line_to(x0, h)
+        cr.close_path()
+        cr.set_source_rgba(c.red, c.green, c.blue, 0.2)
+        cr.fill()
+        cr.append_path(line)
+        cr.set_line_width(2)
+        cr.set_line_join(1)   # round
+        cr.set_source_rgba(c.red, c.green, c.blue, 0.95)
+        cr.stroke()
 
 
 # ---------------------------------------------------------------- download row
@@ -157,44 +338,35 @@ class DownloadRow(Gtk.ListBoxRow):
         super().__init__(activatable=True)
         self.win = win
         self.item = item
-        self.add_css_class("dl-row")
 
-        box = Gtk.Box(spacing=12, margin_top=10, margin_bottom=10, margin_start=12, margin_end=8)
-        self.icon = Gtk.Image(pixel_size=20, valign=Gtk.Align.CENTER)
-        self.icon.add_css_class("dl-icon")
+        box = Gtk.Box(spacing=14, css_classes=["dl-row"])
+        self.icon = Gtk.Image(pixel_size=18, valign=Gtk.Align.CENTER)
+        self.icon.add_css_class("dl-tile")
         box.append(self.icon)
 
         mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, hexpand=True,
                       valign=Gtk.Align.CENTER)
-        self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
-        self.name.add_css_class("dl-name")
+        self.name = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, css_classes=["dl-row-text"])
         self.bar = Gtk.ProgressBar()
         self.bar.add_css_class("dl")
-        self.status = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
-        self.status.add_css_class("dl-status")
-        self.status.add_css_class("dim-label")
+        self.status = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, css_classes=["dl-row-sub"])
         mid.append(self.name)
         mid.append(self.bar)
         mid.append(self.status)
         box.append(mid)
 
-        self.play = Gtk.Button(icon_name="media-playback-start-symbolic", valign=Gtk.Align.CENTER,
-                               tooltip_text="Play", visible=False)
-        self.play.add_css_class("circular")
-        self.play.add_css_class("suggested-action")
+        self.play = icon_button("media-playback-start-symbolic", "Play", "circular", "suggested-action",
+                                valign=Gtk.Align.CENTER, visible=False)
         self.play.connect("clicked", lambda *_: self.win.app.play(self.item))
         box.append(self.play)
 
-        self.toggle = Gtk.Button(valign=Gtk.Align.CENTER)
-        self.toggle.add_css_class("flat")
-        self.toggle.add_css_class("circular")
+        self.toggle = icon_button("media-playback-pause-symbolic", "Pause", "flat", "circular",
+                                  valign=Gtk.Align.CENTER)
         self.toggle.connect("clicked", lambda *_: self.win.toggle_item(self.item))
         box.append(self.toggle)
 
-        self.folder = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
-                                 tooltip_text="Show in Folder")
-        self.folder.add_css_class("flat")
-        self.folder.add_css_class("circular")
+        self.folder = icon_button("folder-open-symbolic", "Show in Folder", "flat", "circular",
+                                  valign=Gtk.Align.CENTER)
         self.folder.connect("clicked", lambda *_: self.win.show_in_folder(self.item))
         box.append(self.folder)
 
@@ -250,6 +422,7 @@ class DownloadRow(Gtk.ListBoxRow):
         self.name.set_label(it.name)
         self.name.set_tooltip_text(it.name)
         self.bar.set_fraction(it.progress)
+        self.bar.set_visible(it.state != DONE)   # a finished download is just its name and size
         self.status.set_label(describe(it))
         self.status.set_tooltip_text(it.error or None)
 
@@ -279,16 +452,13 @@ class DownloadRow(Gtk.ListBoxRow):
 
         if it.state == SEEDING:
             self.toggle.set_icon_name("media-playback-stop-symbolic")
-            self.toggle.set_tooltip_text("Stop Sharing")
         elif it.state == ERROR:
             self.toggle.set_icon_name("view-refresh-symbolic")
-            self.toggle.set_tooltip_text("Retry")
         elif it.state == PAUSED:
             self.toggle.set_icon_name("media-playback-start-symbolic")
-            self.toggle.set_tooltip_text("Resume")
         else:
             self.toggle.set_icon_name("media-playback-pause-symbolic")
-            self.toggle.set_tooltip_text("Pause")
+        self.toggle.set_tooltip_text(main_action(it))
         self.toggle.set_visible(it.state != DONE)
         self.folder.set_visible(finished)
         self.play.set_visible(it.stream and it.state != ERROR)
@@ -500,92 +670,75 @@ class PrefsDialog(Adw.PreferencesDialog):
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title=APP_NAME, default_width=860, default_height=580)
+        super().__init__(application=app, title=APP_NAME, default_width=1080, default_height=680)
         self.set_size_request(360, 300)
+        self.add_css_class("dl")
         self.app = app
         self.rows = {}
-        self.filter = "all"
+        self.items = []
+        self.filter = "all"        # the view on show: all, active, done or search
+        self.narrow = False
+        self.stage_open = False    # on a narrow window: the column has taken the window over
+        self.history = {}          # download key -> its speed over the last minute
+        self.total_history = deque(maxlen=HISTORY)
+        self._sampled = 0.0
+        self._free = ""
+        self._hue = None
+        self._shown = None         # what the column last showed of the picked download
 
-        tv = Adw.ToolbarView()
-        header = Adw.HeaderBar()
-        add = Gtk.Button(icon_name="list-add-symbolic", tooltip_text="Add Download (Ctrl+N)")
-        add.connect("clicked", lambda *_: self.show_add())
-        header.pack_start(add)
-        self.search_entry = Gtk.SearchEntry(placeholder_text="Search", width_chars=12,
-                                            max_width_chars=12, tooltip_text="Search (Ctrl+F)")
-        self.search_entry.connect("activate", lambda e: self.run_search(e.get_text()))
-        self.search_entry.connect("stop-search", lambda *_: self.leave_search())
-        header.pack_start(self.search_entry)
+        self._palette = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self._palette,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+        self._apply_palette(HOUSE)
+        Adw.StyleManager.get_default().connect("notify::dark",
+                                               lambda *_: self._apply_palette(self._hue, force=True))
 
-        self.tabs = Adw.ToggleGroup()
-        for name, icon, tip in (("all", "view-list-bullet-symbolic", "All"),
-                                ("active", "folder-download-symbolic", "Downloading"),
-                                ("done", "object-select-symbolic", "Finished"),
-                                ("search", "system-search-symbolic", "Search Results")):
-            self.tabs.add(Adw.Toggle(name=name, icon_name=icon, tooltip=tip))
-        self.tabs.set_active_name("all")
-        self.tabs.connect("notify::active-name", self.on_tab)
-        header.set_title_widget(self.tabs)
+        self.toasts = Adw.ToastOverlay()
+        self.set_content(self.toasts)
+        whole = Gtk.Box()
+        self.toasts.set_child(whole)
 
-        menu = Gio.Menu()
-        s = Gio.Menu()
-        s.append("Clear Finished", "win.clear-finished")
-        menu.append_section(None, s)
-        s = Gio.Menu()
-        s.append("Open Downloads Folder", "win.open-dir")
-        s.append("Preferences", "app.preferences")
-        s.append("About Downloader", "app.about")
-        menu.append_section(None, s)
-        header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
-                                       primary=True, tooltip_text="Main Menu"))
-        for icon, tip, action in (("media-playback-start-symbolic", "Resume All", "win.resume-all"),
-                                  ("media-playback-stop-symbolic", "Stop All", "win.pause-all")):
-            header.pack_end(Gtk.Button(icon_name=icon, tooltip_text=tip, action_name=action))
-        tv.add_top_bar(header)
+        self.library = Adw.ToolbarView(hexpand=True)
+        self.library.add_top_bar(self._build_header())
+        self.library.add_top_bar(self._build_tabs())
         self.banner = Adw.Banner()
         self.banner.connect("button-clicked", lambda *_: app.install_engines())
-        tv.add_top_bar(self.banner)
+        self.library.add_top_bar(self.banner)
         self.show_missing_banner()
 
-        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
-        self.list.add_css_class("boxed-list")
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE, valign=Gtk.Align.START,
+                                activate_on_single_click=False, css_classes=["dl-rows"])
         self.list.set_sort_func(lambda a, b: (b.item.added > a.item.added) - (b.item.added < a.item.added))
         self.list.set_filter_func(self.filter_row)
-        self.list.connect("row-activated", lambda _l, row: self.open_item(row.item))
-        clamp = Adw.Clamp(maximum_size=960, child=self.list, margin_top=12, margin_bottom=12,
-                          margin_start=12, margin_end=12)
-        self.scroll = Gtk.ScrolledWindow(child=clamp, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.list.connect("row-activated", self.on_row_activated)
+        self.list.connect("row-selected", lambda *_: self._refresh_stage())
+        self.scroll = Gtk.ScrolledWindow(child=self.list, hscrollbar_policy=Gtk.PolicyType.NEVER)
 
-        empty_btn = Gtk.Button(label="Add Download", halign=Gtk.Align.CENTER)
-        empty_btn.add_css_class("pill")
-        empty_btn.add_css_class("suggested-action")
-        empty_btn.connect("clicked", lambda *_: self.show_add())
-        self.empty = Adw.StatusPage(
-            icon_name="folder-download-symbolic", title="No Downloads",
-            description="Add a magnet link, a .torrent file or any direct download link.\n"
-                        "You can also paste with Ctrl+V or drop files here.",
-            child=empty_btn)
-        self.empty_filtered = Adw.StatusPage(icon_name="folder-download-symbolic", title="Nothing Here")
+        empty_btn = Gtk.Button(label="Add Download", action_name="win.add",
+                               css_classes=["pill", "suggested-action"])
+        self.empty = search_ui.welcome(
+            "No downloads yet",
+            "Add a magnet link, a .torrent file or any direct download link.\n"
+            "You can also paste with Ctrl+V or drop files here.", empty_btn)
+        self.empty_filtered = search_ui.welcome("Nothing here")
 
-        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120,
+                               vexpand=True)
         self.stack.add_named(self.empty, "empty")
         self.stack.add_named(self.empty_filtered, "empty-filtered")
         self.stack.add_named(self.scroll, "list")
         self.search_page = search_ui.SearchPage(self)
         self.stack.add_named(self.search_page, "search")
-        self.toasts = Adw.ToastOverlay(child=self.stack)
-        tv.set_content(self.toasts)
+        self.library.set_content(self.stack)
+        self.library.add_bottom_bar(self._build_mini())
+        whole.append(self.library)
+        whole.append(self._build_stage())
 
-        bar = Gtk.Box(spacing=18)
-        bar.add_css_class("status-bar")
-        self.speed_label = Gtk.Label(xalign=0, hexpand=True)
-        self.free_label = Gtk.Label(xalign=1)
-        for l in (self.speed_label, self.free_label):
-            l.add_css_class("dim-label")
-        bar.append(self.speed_label)
-        bar.append(self.free_label)
-        tv.add_bottom_bar(bar)
-        self.set_content(tv)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(NARROW))
+        narrow.connect("apply", lambda b: self._set_narrow(True))
+        narrow.connect("unapply", lambda b: self._set_narrow(False))
+        self.add_breakpoint(narrow)
+        self._layout()
 
         for name, fn in (("pause-all", lambda: self.all_items(pause=True)),
                          ("resume-all", lambda: self.all_items(pause=False)),
@@ -600,6 +753,13 @@ class Window(Adw.ApplicationWindow):
         keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
         keys.connect("key-pressed", self.on_key)
         self.add_controller(keys)
+        # Escape lets go of the picked download, once nothing else (the search box) wanted the key.
+        escape = Gtk.EventControllerKey()
+        escape.connect("key-pressed", self.on_escape)
+        self.add_controller(escape)
+        back = Gtk.GestureClick(button=8)   # the mouse's Back button
+        back.connect("pressed", lambda *_: self.show_stage(False))
+        self.add_controller(back)
 
         drop = Gtk.DropTarget(actions=Gdk.DragAction.COPY)
         drop.set_gtypes([Gdk.FileList, str])
@@ -607,6 +767,326 @@ class Window(Adw.ApplicationWindow):
         drop.connect("enter", lambda *_: (self.toasts.add_css_class("drop-highlight"), Gdk.DragAction.COPY)[1])
         drop.connect("leave", lambda *_: self.toasts.remove_css_class("drop-highlight"))
         self.add_controller(drop)
+        self._refresh_stage()
+
+    # -- building
+
+    def _build_header(self):
+        self.header = Adw.HeaderBar(show_title=False, show_end_title_buttons=False)
+        self.header.pack_start(Gtk.Label(label="downloader", css_classes=["dl-wordmark"], margin_start=10))
+        menu = Gio.Menu()
+        s = Gio.Menu()
+        s.append("Clear Finished", "win.clear-finished")
+        menu.append_section(None, s)
+        s = Gio.Menu()
+        s.append("Open Downloads Folder", "win.open-dir")
+        s.append("Preferences", "app.preferences")
+        s.append("About Downloader", "app.about")
+        menu.append_section(None, s)
+        self.header.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                            primary=True, tooltip_text="Main Menu"))
+        self.search_entry = Gtk.SearchEntry(placeholder_text="Search", width_request=150,
+                                            max_width_chars=22, tooltip_text="Search (Ctrl+F)")
+        self.search_entry.connect("activate", lambda e: self.run_search(e.get_text()))
+        self.search_entry.connect("stop-search", lambda *_: self.leave_search())
+        self.header.pack_end(self.search_entry)
+        return self.header
+
+    def _build_tabs(self):
+        """The row of big words under the header: which downloads are on show."""
+        row = Gtk.Box(spacing=4, margin_start=22, margin_end=14, margin_top=2, margin_bottom=10)
+        names = Gtk.Box(spacing=4)
+        self.tabs = {}
+        for name, title in VIEWS:
+            tab = self.tabs[name] = Gtk.Button(label=title, css_classes=["dl-tab", "dl-display"])
+            tab.connect("clicked", lambda b, n=name: self.set_view(n))
+            names.append(tab)
+        self.tabs["all"].add_css_class("on")
+        # Where the window is too tight the names give way at their end; they never push the column.
+        row.append(Gtk.ScrolledWindow(child=names, hexpand=True, propagate_natural_width=True,
+                                      propagate_natural_height=True, hscrollbar_policy=Gtk.PolicyType.EXTERNAL,
+                                      vscrollbar_policy=Gtk.PolicyType.NEVER))
+        for icon, tip, action in (("media-playback-start-symbolic", "Resume All", "win.resume-all"),
+                                  ("media-playback-stop-symbolic", "Stop All", "win.pause-all"),
+                                  ("list-add-symbolic", "Add Download (Ctrl+N)", "win.add")):
+            row.append(icon_button(icon, tip, "flat", "dl-sort", valign=Gtk.Align.END, action_name=action))
+        return row
+
+    def _build_mini(self):
+        """On a narrow window there is no column, so the speed and the room left sit under the list."""
+        self.mini = Gtk.Box(spacing=18, css_classes=["dl-mini"], visible=False)
+        self.speed_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                                     css_classes=["dl-dim"])
+        self.free_label = Gtk.Label(xalign=1, css_classes=["dl-dim"])
+        self.mini.append(self.speed_label)
+        self.mini.append(self.free_label)
+        return self.mini
+
+    def _build_stage(self):
+        self.stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["dl-stage"])
+        strip = Gtk.Box(margin_start=8, margin_end=6, margin_top=6)
+        self.stage_back = icon_button("go-previous-symbolic", "Back", "flat", valign=Gtk.Align.CENTER)
+        self.stage_back.connect("clicked", lambda b: self.show_stage(False))
+        strip.append(self.stage_back)
+        # While one download is picked, the speed of all of them together stays in sight up here.
+        self.stage_total = Gtk.Label(css_classes=["dl-time"], margin_start=18, visible=False)
+        strip.append(self.stage_total)
+        strip.append(Gtk.Box(hexpand=True, height_request=34))
+        strip.append(Gtk.WindowControls(side=Gtk.PackType.END))
+        self.stage.append(Gtk.WindowHandle(child=strip))
+        self.stage_pages = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=120,
+                                     vhomogeneous=False)
+        self.stage_pages.add_named(self._build_overview(), "overview")
+        self.stage_pages.add_named(self._build_detail(), "item")
+        self.stage_clamp = Adw.Clamp(child=self.stage_pages, maximum_size=COLUMN, tightening_threshold=COLUMN)
+        self.stage.append(Gtk.ScrolledWindow(child=self.stage_clamp, vexpand=True,
+                                             hscrollbar_policy=Gtk.PolicyType.NEVER))
+        return self.stage
+
+    @staticmethod
+    def _stage_page():
+        return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=26, margin_end=26, margin_top=6,
+                       margin_bottom=24)
+
+    @staticmethod
+    def _detail(box, key):
+        """A line of the column: a pale name and its value.  Returns the value's label."""
+        row = Gtk.Box(spacing=12, css_classes=["dl-detail"])
+        name = Gtk.Label(label=key, xalign=0, css_classes=["dl-key"])
+        value = Gtk.Label(xalign=1, hexpand=True, ellipsize=Pango.EllipsizeMode.START, css_classes=["dl-stat"])
+        row.append(name)
+        row.append(value)
+        box.append(row)
+        value.row, value.key = row, name
+        return value
+
+    def _build_overview(self):
+        page = self._stage_page()
+        page.append(Gtk.Label(label="All downloads", xalign=0, css_classes=["dl-section"]))
+        self.ov_big = Gtk.Label(xalign=0, css_classes=["dl-stage-big"])
+        self.ov_sub = Gtk.Label(xalign=0, wrap=True, css_classes=["dl-stage-sub"])
+        self.ov_graph = Graph(margin_top=18, margin_bottom=8)
+        page.append(self.ov_big)
+        page.append(self.ov_sub)
+        page.append(self.ov_graph)
+        self.ov_active = self._detail(page, "Downloading")
+        self.ov_done = self._detail(page, "Finished")
+        self.ov_free = self._detail(page, "Free space")
+        page.append(Gtk.Button(label="Add Download", css_classes=["dl-main"], action_name="win.add",
+                               margin_top=22))
+        pair = Gtk.Box(spacing=10, homogeneous=True, margin_top=10)
+        pair.append(Gtk.Button(label="Resume All", css_classes=["dl-second"], action_name="win.resume-all"))
+        pair.append(Gtk.Button(label="Stop All", css_classes=["dl-second"], action_name="win.pause-all"))
+        page.append(pair)
+        return page
+
+    def _build_detail(self):
+        page = self._stage_page()
+        self.it_kind = Gtk.Label(xalign=0, css_classes=["dl-section"])
+        self.it_big = Gtk.Label(xalign=0, css_classes=["dl-stage-big"])
+        self.it_sub = Gtk.Label(xalign=0, wrap=True, css_classes=["dl-stage-sub"])
+        self.it_bar = Gtk.ProgressBar(margin_top=14)
+        self.it_name = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=4,
+                                 ellipsize=Pango.EllipsizeMode.END, margin_top=16,
+                                 css_classes=["dl-stage-title", "dl-display"])
+        self.it_graph = Graph(margin_top=18)
+        for w in (self.it_kind, self.it_big, self.it_sub, self.it_bar, self.it_name, self.it_graph):
+            page.append(w)
+        details = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=8)
+        self.it_speed = self._detail(details, "Speed")
+        self.it_size = self._detail(details, "Downloaded")
+        self.it_peers = self._detail(details, "Peers")
+        self.it_dir = self._detail(details, "Saved in")
+        page.append(details)
+        self.it_error = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, margin_top=12,
+                                  visible=False, css_classes=["dl-note"])
+        page.append(self.it_error)
+
+        self.it_main = Gtk.Button(css_classes=["dl-main"], margin_top=22)
+        self.it_main.connect("clicked", lambda b: self.on_picked(self.toggle_item))
+        page.append(self.it_main)
+        self.it_play = Gtk.Button(label="Play", css_classes=["dl-second"], margin_top=10, visible=False)
+        self.it_play.connect("clicked", lambda b: self.on_picked(self.app.play))
+        page.append(self.it_play)
+        tools = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER, margin_top=14)
+        self.it_tools = {}
+        for name, icon, tip, fn in (
+                ("open", "document-open-symbolic", "Open", self.open_item),
+                ("folder", "folder-open-symbolic", "Show in Folder", self.show_in_folder),
+                ("copy", "edit-copy-symbolic", "Copy Link", self.copy_link),
+                ("remove", "list-remove-symbolic", "Remove from List", lambda it: self.remove_item(it, False)),
+                ("delete", "user-trash-symbolic", "Remove and Delete Files",
+                 lambda it: self.remove_item(it, True))):
+            b = self.it_tools[name] = icon_button(icon, tip, "flat", "dl-round")
+            if name == "delete":
+                b.add_css_class("danger")
+            b.connect("clicked", lambda _b, fn=fn: self.on_picked(fn))
+            tools.append(b)
+        page.append(tools)
+        return page
+
+    # -- layout
+
+    def _set_narrow(self, narrow):
+        self.narrow = narrow
+        (self.add_css_class if narrow else self.remove_css_class)("narrow")
+        if not narrow:
+            self.stage_open = False
+        # Without the column in sight, one click on a download opens it over the list.
+        self.list.set_activate_on_single_click(narrow)
+        self._layout()
+
+    def _layout(self):
+        wide = not self.narrow
+        self.library.set_visible(wide or not self.stage_open)
+        self.stage.set_visible(wide or self.stage_open)
+        self.stage.set_hexpand(not wide)
+        self.stage.set_size_request(COLUMN if wide else -1, -1)
+        for setter in (self.stage_clamp.set_maximum_size, self.stage_clamp.set_tightening_threshold):
+            setter(COLUMN if wide else 560)
+        self.stage_back.set_visible(not wide)
+        self.header.set_show_end_title_buttons(not self.stage.get_visible())
+        self.mini.set_visible(not wide)
+
+    def show_stage(self, show):
+        show = bool(show and self.narrow and self.picked() is not None)
+        if show != self.stage_open:
+            self.stage_open = show
+            self._layout()
+
+    def on_row_activated(self, _list, row):
+        if self.narrow:
+            self.show_stage(True)
+        else:
+            self.open_item(row.item)
+
+    def on_escape(self, _ctl, keyval, _code, _state):
+        if keyval != Gdk.KEY_Escape:
+            return False
+        if self.stage_open:
+            self.show_stage(False)
+        elif self.list.get_selected_row() is not None:
+            self.list.unselect_all()
+        else:
+            return False
+        return True
+
+    # -- the column
+
+    def picked(self):
+        row = self.list.get_selected_row()
+        return row.item if row is not None else None
+
+    def on_picked(self, fn):
+        it = self.picked()
+        if it is not None:
+            fn(it)
+
+    def _refresh_stage(self):
+        it = self.picked()
+        items = self.items
+        self.stage_pages.set_visible_child_name("item" if it is not None else "overview")
+        self.stage_total.set_visible(it is not None)
+        if it is None:
+            self._shown = None
+            if self.stage_open:
+                self.show_stage(False)
+            self._show_overview(items)
+            # Its own blue; green once everything in the list has arrived.
+            hue = FINE if items and all(i.state in FINISHED_STATES for i in items) else HOUSE
+        else:
+            self._show_item(it)
+            hue = hue_of(it)
+        self._apply_palette(hue)
+
+    def _show_overview(self, items):
+        active = sum(1 for i in items if i.state in (DOWNLOADING, METADATA, CONNECTING))
+        done = sum(1 for i in items if i.state in FINISHED_STATES)
+        self.ov_big.set_label(fmt_speed(sum(i.down for i in items)))
+        if active:
+            left = [i.eta for i in items if i.eta is not None]
+            sub = f"{active} downloading" + (" · " + fmt_eta(max(left)) if left else "")
+        elif items:
+            sub = "Nothing downloading right now"
+        else:
+            sub = "Nothing here yet"
+        self.ov_sub.set_label(sub)
+        self.ov_graph.plot(self.total_history)
+        self.ov_active.set_label(str(active))
+        self.ov_done.set_label(str(done))
+        self.ov_free.set_label(self._free)
+        self.ov_free.row.set_visible(bool(self._free))
+
+    def _show_item(self, it):
+        self.stage_total.set_label("All  ↓ " + fmt_speed(sum(i.down for i in self.items)))
+        self.it_graph.plot(self.history.get(it.key, ()))
+        sig = (it.key, it.name, it.state, it.done, it.total, it.down, it.peers, it.error, it.stream,
+               it.save_dir, it.link)
+        if sig == self._shown:
+            return
+        self._shown = sig
+        finished = it.state in FINISHED_STATES
+        failed = it.state == ERROR
+        self.it_kind.set_label("Torrent" if it.kind == "torrent" else "Direct link")
+        self.it_big.set_label(figure(it))
+        self.it_sub.set_label(headline(it))
+        self.it_bar.set_fraction(it.progress)
+        self.it_name.set_label(it.name)
+        self.it_name.set_tooltip_text(it.name)
+        self.it_graph.set_visible(not finished and not failed)
+
+        self.it_speed.set_label(fmt_speed(it.down))
+        self.it_speed.row.set_visible(it.state == DOWNLOADING)
+        if finished:
+            self.it_size.key.set_label("Size")
+            self.it_size.set_label(fmt_size(it.total))
+        else:
+            self.it_size.key.set_label("Downloaded")
+            self.it_size.set_label(f"{fmt_size(it.done)} of {fmt_size(it.total)}" if it.total
+                                   else fmt_size(it.done))
+        self.it_size.row.set_visible(bool(it.total or it.done))
+        self.it_peers.key.set_label("Peers" if it.kind == "torrent" else "Connections")
+        self.it_peers.set_label(str(it.peers))
+        self.it_peers.row.set_visible(it.state in (DOWNLOADING, METADATA) and it.peers > 0)
+        self.it_dir.set_label(short_dir(it.save_dir))
+        self.it_dir.set_tooltip_text(it.save_dir)
+        self.it_dir.row.set_visible(bool(it.save_dir))
+        self.it_error.set_label(error_text(it) if failed else "")
+        self.it_error.set_visible(failed)
+
+        self.it_main.set_label(main_action(it))
+        self.it_play.set_visible(bool(it.stream) and not failed)
+        self.it_tools["open"].set_sensitive(finished or it.kind == "torrent")
+        self.it_tools["copy"].set_sensitive(bool(it.link))
+
+    def _apply_palette(self, h, force=False):
+        """Paint the window and the column in one hue: the wash, the column's gradient, the accent."""
+        if h == self._hue and not force:
+            return
+        self._hue = h
+        s, h2 = 0.62, (h + 0.08) % 1
+        dark = Adw.StyleManager.get_default().get_dark()
+        top = colorsys.hls_to_rgb(h, 0.27, 0.6)
+        mid = colorsys.hls_to_rgb(h, 0.19, 0.55)
+        bottom = colorsys.hls_to_rgb(h, 0.1, 0.5)
+        ink = colorsys.hls_to_rgb(h, 0.76, s + 0.15)
+        text = colorsys.hls_to_rgb(h, 0.72 if dark else 0.36, s)
+        fill = colorsys.hls_to_rgb(h, 0.64 if dark else 0.42, s)
+        on_fill = "#111114" if 0.2126 * fill[0] + 0.7152 * fill[1] + 0.0722 * fill[2] > 0.5 else "#ffffff"
+        wash = 0.34 if dark else 0.55
+        wa = colorsys.hls_to_rgb(h, wash, s)
+        wm = colorsys.hls_to_rgb(h, wash * (0.7 if dark else 1.2), s * 0.8)
+        wb = colorsys.hls_to_rgb(h2, wash, s)
+        amount, middle = (30, 13) if dark else (22, 9)
+
+        def mix(colour, part):
+            return f"color-mix(in srgb, var(--window-bg-color), {_hex(colour)} {part}%)"
+        self._palette.load_from_string(
+            f"window.dl {{ background-image: linear-gradient(to right, {mix(wa, amount)}, "
+            f"{mix(wm, middle)} 50%, {mix(wb, amount)}); }}\n"
+            f":root {{ --dl-tint: {_hex(top)}; --dl-a: {_hex(top)}; --dl-m: {_hex(mid)}; --dl-b: {_hex(bottom)}; "
+            f"--dl-ink: {_hex(ink)}; --accent-color: {_hex(text)}; --accent-bg-color: {_hex(fill)}; "
+            f"--accent-fg-color: {on_fill}; }}")
 
     def show_missing_banner(self):
         pkgs = self.app.missing_packages()
@@ -626,6 +1106,7 @@ class Window(Adw.ApplicationWindow):
     # -- refresh
 
     def update(self, items):
+        self.items = items
         seen = set()
         for it in items:
             seen.add(it.key)
@@ -639,31 +1120,43 @@ class Window(Adw.ApplicationWindow):
         for key in list(self.rows):
             if key not in seen:
                 self.list.remove(self.rows.pop(key))
+                self.history.pop(key, None)
+        # One reading a second for the graphs, however often the list is refreshed.
+        now = time.monotonic()
+        if now - self._sampled >= 0.9:
+            self._sampled = now
+            self.total_history.append(sum(i.down for i in items))
+            for it in items:
+                self.history.setdefault(it.key, deque(maxlen=HISTORY)).append(it.down)
         self.list.invalidate_filter()
+        picked = self.list.get_selected_row()
+        if picked is not None and (self.filter == "search" or not self.filter_row(picked)):
+            self.list.unselect_row(picked)
         visible = any(self.filter_row(r) for r in self.rows.values())
         if self.filter == "search":
-            pass  # the search page stays up; the status bar below still updates
+            pass  # the search page stays up; the column and the line below still update
         elif not self.rows:
             self.stack.set_visible_child_name("empty")
         elif not visible:
-            self.empty_filtered.set_title("Nothing Downloading" if self.filter == "active" else "Nothing Finished Yet")
+            self.empty_filtered.title.set_label("Nothing downloading" if self.filter == "active"
+                                                else "Nothing finished yet")
             self.stack.set_visible_child_name("empty-filtered")
         else:
             self.stack.set_visible_child_name("list")
 
-        down = sum(i.down for i in items)
-        up = sum(i.up for i in items)
         active = sum(1 for i in items if i.state in (DOWNLOADING, METADATA, CONNECTING))
-        text = f"↓ {fmt_speed(down)}    ↑ {fmt_speed(up)}"
+        text = "↓ " + fmt_speed(sum(i.down for i in items))
         if active:
-            text += f"    {active} active"
+            text += f"    {active} downloading"
         self.speed_label.set_label(text)
         try:
             info = Gio.File.new_for_path(self.app.cfg["download_dir"]).query_filesystem_info(
                 "filesystem::free", None)
-            self.free_label.set_label(f"{fmt_size(info.get_attribute_uint64('filesystem::free'))} free")
+            self._free = fmt_size(info.get_attribute_uint64("filesystem::free"))
         except GLib.Error:
-            self.free_label.set_label("")
+            self._free = ""
+        self.free_label.set_label(f"{self._free} free" if self._free else "")
+        self._refresh_stage()
 
     def filter_row(self, row):
         st = row.item.state
@@ -673,9 +1166,13 @@ class Window(Adw.ApplicationWindow):
             return st in FINISHED_STATES
         return True
 
-    def on_tab(self, *_):
-        self.filter = self.tabs.get_active_name() or "all"
-        if self.filter == "search":
+    def set_view(self, name):
+        if name not in dict(VIEWS):
+            name = "all"
+        self.filter = name
+        for n, tab in self.tabs.items():
+            (tab.add_css_class if n == name else tab.remove_css_class)("on")
+        if name == "search":
             self.stack.set_visible_child_name("search")
             self.search_page.refresh()
             if not self.search_page.query:
@@ -687,12 +1184,12 @@ class Window(Adw.ApplicationWindow):
     def run_search(self, text):
         if not text.strip():
             return
-        self.tabs.set_active_name("search")
+        self.set_view("search")
         self.search_page.search(text)
 
     def leave_search(self):
         if self.filter == "search":
-            self.tabs.set_active_name("all")
+            self.set_view("all")
 
     # -- adding
 

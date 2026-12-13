@@ -2,7 +2,7 @@
 
 import threading
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, GLib, Gtk, Pango
 
 import search
 
@@ -36,34 +36,53 @@ def flat_button(icon, tooltip):
     return b
 
 
+def welcome(title, text="", button=None):
+    """A page with nothing on it yet: a big line, a pale one under it, and maybe a button.
+    The labels stay reachable as .title and .text, the button as .button."""
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, valign=Gtk.Align.CENTER,
+                  halign=Gtk.Align.CENTER, margin_start=24, margin_end=24, margin_bottom=40)
+    box.title = Gtk.Label(label=title, wrap=True, justify=Gtk.Justification.CENTER,
+                          css_classes=["dl-welcome-title", "dl-display"])
+    box.text = Gtk.Label(label=text, wrap=True, justify=Gtk.Justification.CENTER, css_classes=["dl-dim"],
+                         visible=bool(text))
+    box.append(box.title)
+    box.append(box.text)
+    box.button = button
+    if button is not None:
+        button.set_halign(Gtk.Align.CENTER)
+        button.set_margin_top(10)
+        box.append(button)
+    return box
+
+
 # ---------------------------------------------------------------- one result
 
 
-class ResultRow(Adw.ActionRow):
+class ResultRow(Gtk.ListBoxRow):
     def __init__(self, page, r):
-        super().__init__(title=r.name, use_markup=False, title_lines=1, activatable=True)
+        super().__init__(activatable=True, tooltip_text=r.name)
         self.page = page
         self.r = r
-        self.set_tooltip_text(r.name)
 
+        box = Gtk.Box(spacing=14, css_classes=["dl-row"])
         icon = Gtk.Image(icon_name="network-transmit-receive-symbolic" if r.kind == "torrent"
-                         else "web-browser-symbolic")
-        icon.add_css_class("dl-icon")
-        icon.add_css_class("search-icon")
+                         else "web-browser-symbolic", pixel_size=18, valign=Gtk.Align.CENTER)
+        icon.add_css_class("dl-tile")
         if r.kind != "torrent":
             icon.add_css_class("link")
-        self.add_prefix(icon)
-
+        box.append(icon)
+        box.append(Gtk.Label(label=r.name, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                             css_classes=["dl-row-text"]))
         if r.size:
-            self.set_subtitle(fmt_size(r.size))
+            box.append(Gtk.Label(label=fmt_size(r.size), css_classes=["dl-row-end"]))
         if r.kind == "torrent":
             self.action = flat_button("folder-download-symbolic", "Download")
         else:
             self.action = flat_button("view-list-bullet-symbolic", "Choose Files to Download")
         self.action.add_css_class("circular")
         self.action.connect("clicked", lambda *_: self.activate_main())
-        self.add_suffix(self.action)
-        self.connect("activated", lambda *_: self.activate_main())
+        box.append(self.action)
+        self.set_child(box)
         if r.link and r.link in page.added:
             self.mark_added()
 
@@ -102,8 +121,8 @@ class SearchPage(Gtk.Box):
 
         top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         bar = Gtk.Box(spacing=8)
-        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=3)
-        self.title.add_css_class("heading")
+        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                               css_classes=["dl-head-title", "dl-display"])
         self.spinner = Adw.Spinner(visible=False)
         bar.append(self.title)
         bar.append(self.spinner)
@@ -123,26 +142,28 @@ class SearchPage(Gtk.Box):
         self.engine_line.add_css_class("caption")
         self.engine_line.add_css_class("dim-label")
         top.append(self.engine_line)
-        self.top = Adw.Clamp(maximum_size=960, child=top, margin_top=12, margin_start=12, margin_end=12,
-                             visible=False)
+        # In line with the row of big words above it.
+        top.set_margin_start(22)
+        top.set_margin_end(14)
+        top.set_margin_bottom(8)
+        top.set_visible(False)
+        self.top = top
         self.append(self.top)
 
-        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START)
-        self.list.add_css_class("boxed-list")
-        self.more = Gtk.Label(wrap=True, margin_top=12, visible=False)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, valign=Gtk.Align.START,
+                                css_classes=["dl-rows"])
+        self.list.connect("row-activated", lambda _l, row: row.activate_main())
+        self.more = Gtk.Label(wrap=True, margin_top=12, margin_bottom=18, visible=False)
         self.more.add_css_class("dim-label")
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.append(self.list)
         box.append(self.more)
-        clamp = Adw.Clamp(maximum_size=960, child=box, margin_top=10, margin_bottom=12,
-                          margin_start=12, margin_end=12)
-        scroll = Gtk.ScrolledWindow(child=clamp, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        scroll = Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
 
         self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, vexpand=True)
-        self.start_page = Adw.StatusPage(
-            icon_name="system-search-symbolic", title="Search for Torrents and Downloads",
-            description="Type in the search box at the top and press Enter.\n"
-                        "Choose which sites to search with the ⚙ button or in Preferences → Search.")
+        self.start_page = welcome("Search for torrents",
+                                  "Type in the search box at the top and press Enter.\n"
+                                  "Choose which sites to search with the ⚙ button or in Preferences → Search.")
         self.stack.add_named(self.start_page, "start")
         loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, valign=Gtk.Align.CENTER)
         sp = Adw.Spinner(width_request=40, height_request=40, halign=Gtk.Align.CENTER)
@@ -151,7 +172,9 @@ class SearchPage(Gtk.Box):
         loading.append(sp)
         loading.append(self.loading_label)
         self.stack.add_named(loading, "loading")
-        self.empty = Adw.StatusPage(icon_name="system-search-symbolic", title="No Results")
+        engines_pick = Gtk.Button(label="Choose Search Engines", css_classes=["pill", "suggested-action"])
+        engines_pick.connect("clicked", lambda *_: self.win.app.show_prefs("search"))
+        self.empty = welcome("No results", "", engines_pick)
         self.stack.add_named(self.empty, "empty")
         self.stack.add_named(scroll, "list")
         self.append(self.stack)
@@ -171,12 +194,7 @@ class SearchPage(Gtk.Box):
         self.pending = [e.name for e in engines]
         self.top.set_visible(True)
         if not engines:
-            btn = Gtk.Button(label="Choose Search Engines", halign=Gtk.Align.CENTER)
-            btn.add_css_class("pill")
-            btn.connect("clicked", lambda *_: self.win.app.show_prefs("search"))
-            self.empty.set_title("No Search Engines Turned On")
-            self.empty.set_description(None)
-            self.empty.set_child(btn)
+            self._show_empty("No search engines turned on", "", button=True)
             self.refresh()
             return
 
@@ -271,13 +289,18 @@ class SearchPage(Gtk.Box):
             self.stack.set_visible_child_name("loading")
         else:
             if enabled_engines(self.win.app.cfg):
-                self.empty.set_title("No Results")
                 errors = [v for v in self.status.values() if not isinstance(v, int)]
-                self.empty.set_description(
+                self._show_empty(
+                    "No results",
                     "None of the search engines could be reached. See the notes above." if errors and
                     len(errors) == len(self.status) else "Try other words, or turn on more search engines.")
-                self.empty.set_child(None)
             self.stack.set_visible_child_name("empty")
+
+    def _show_empty(self, title, text, button=False):
+        self.empty.title.set_label(title)
+        self.empty.text.set_label(text)
+        self.empty.text.set_visible(bool(text))
+        self.empty.button.set_visible(button)
 
 
 # ---------------------------------------------------------------- archive.org files
